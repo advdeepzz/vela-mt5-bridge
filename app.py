@@ -29,10 +29,11 @@ SYMBOL_SUFFIX = os.environ.get("SYMBOL_SUFFIX", "")
 MT_API_KEY = os.environ.get("MT_API_KEY", "")
 MT_ACCOUNT_ID = os.environ.get("MT_ACCOUNT_ID", "")
 DEFAULT_LOT = float(os.environ.get("LOT_SIZE", "0.01"))
+SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प्राईज
 
 # Symbol-wise Lot Size
 SYMBOL_LOTS = {
-    "USTEC": float(os.environ.get("USTEC_LOT", "0.05")),
+    "USTEC": float(os.environ.get("USTEC_LOT", "0.1")),
     "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
 }
 
@@ -188,28 +189,47 @@ def find_matching_orders(exness_symbol, trade_id="", side=""):
 def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="", client_order_id=None):
     url = f"{MT_BASE_URL}/OrderSend"
     operation = "Buy" if order_type == "BUY" else "Sell"
-    params = {
-        "id": MT_ACCOUNT_ID,
-        "symbol": symbol,
-        "operation": operation,
-        "volume": str(volume),
-        "comment": (comment or "")[:30]
-    }
-    if sl is not None:
-        params["stoploss"] = str(round(sl, 2))
-    if tp is not None:
-        params["takeprofit"] = str(round(tp, 2))
-    if client_order_id:
-        params["clientOrderId"] = client_order_id
+    max_attempts = 3
+    status_code, resp_text, ok, state = 500, "", False, None
 
-    try:
-        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
-        ok, state = _parse_mt5_success(res.status_code, res.text)
-        logging.info(f"MT5 TRADE RESPONSE ({res.status_code}, ok={ok}, state={state}): {res.text}")
-        return res.status_code, res.text, ok, state
-    except Exception as e:
-        logging.error(f"MT5 trade exception: {e}")
-        return 500, str(e), False, None
+    for attempt in range(1, max_attempts + 1):
+        params = {
+            "id": MT_ACCOUNT_ID,
+            "symbol": symbol,
+            "operation": operation,
+            "volume": str(volume),
+            "slippage": str(SLIPPAGE),
+            "comment": (comment or "")[:30]
+        }
+        if sl is not None:
+            params["stoploss"] = str(round(sl, 2))
+        if tp is not None:
+            params["takeprofit"] = str(round(tp, 2))
+        if client_order_id:
+            # प्रत्येक Requote retry साठी वेगळा ID जेणेकरून जुना rejected रिस्पॉन्स परत येणार नाही
+            params["clientOrderId"] = (
+                client_order_id if attempt == 1 else f"{client_order_id[:58]}-r{attempt}"
+            )
+
+        try:
+            res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+            status_code, resp_text = res.status_code, res.text
+            ok, state = _parse_mt5_success(status_code, resp_text)
+            logging.info(
+                f"MT5 TRADE RESPONSE (attempt {attempt}/{max_attempts}, "
+                f"http={status_code}, ok={ok}, state={state}): {resp_text}"
+            )
+
+            # यशस्वी किंवा कायमस्वरूपी रिजेक्शन असल्यास थांबा; फक्त Requote (10004) / No prices (10021) वर retry करा
+            if ok or state not in (10004, 10021):
+                return status_code, resp_text, ok, state
+
+            logging.warning(f"Temporary MT5 error state={state}, retrying order ({attempt}/{max_attempts})...")
+        except Exception as e:
+            logging.error(f"MT5 trade exception (attempt {attempt}): {e}")
+            return 500, str(e), False, None
+
+    return status_code, resp_text, ok, state
 
 
 def modify_order_sl(ticket, new_sl, current_tp=None):
