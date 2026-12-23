@@ -38,6 +38,7 @@ SYMBOL_LOTS = {
 
 MT_BASE_URL = "https://api.metatraderapi.net"
 
+
 def map_symbol(raw_ticker):
     if not raw_ticker:
         return None
@@ -47,16 +48,84 @@ def map_symbol(raw_ticker):
             return f"{exness_sym}{SYMBOL_SUFFIX}"
     return raw_ticker
 
+
 def get_lot_size(exness_symbol, data):
     for base_sym, lot in SYMBOL_LOTS.items():
         if exness_symbol and exness_symbol.upper().startswith(base_sym):
             return lot
     return float(data.get("qty", data.get("lot", DEFAULT_LOT)))
 
+
 def mt_headers():
     return {
         "x-api-key": MT_API_KEY
     }
+
+
+def _safe_float(val):
+    try:
+        if val is None or val == "":
+            return None
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_mt5_success(http_status, resp_text):
+    """MetaTrader API returns state=10009 when the broker actually executes the call."""
+    if http_status not in (200, 201):
+        return False, None
+    try:
+        parsed = json.loads(resp_text)
+        if isinstance(parsed, dict) and "state" in parsed:
+            state = parsed.get("state")
+            return state == 10009, state
+    except (ValueError, TypeError):
+        pass
+    return True, None
+
+
+def _extract_order_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("orders", "positions", "data", "result"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return val
+    return []
+
+
+def _get_order_side(order):
+    otype = str(
+        order.get("orderType")
+        or order.get("type")
+        or order.get("operation")
+        or ""
+    ).lower()
+    if "buy" in otype or otype == "0":
+        return "long"
+    if "sell" in otype or otype == "1":
+        return "short"
+    return ""
+
+
+def _order_matches_side(order, side):
+    if not side:
+        return True
+    order_side = _get_order_side(order)
+    if not order_side:
+        return True
+    return order_side == side
+
+
+def _sanitize_client_order_id(event_id, trade_id):
+    raw = str(event_id or trade_id or "").strip()
+    if not raw:
+        return None
+    cleaned = re.sub(r'[^a-zA-Z0-9_\-]', '-', raw)
+    return cleaned[:64] if cleaned else None
+
 
 def get_live_price(symbol):
     url = f"{MT_BASE_URL}/GetQuote"
@@ -65,7 +134,7 @@ def get_live_price(symbol):
         "symbol": symbol
     }
     try:
-        res = requests.get(url, headers=mt_headers(), params=params, timeout=10)
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=15)
         if res.status_code == 200:
             return res.json()
         logging.error(f"Price fetch failed ({res.status_code}): {res.text}")
@@ -73,7 +142,50 @@ def get_live_price(symbol):
         logging.error(f"Price fetch exception: {e}")
     return None
 
-def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment=""):
+
+def get_opened_orders():
+    url = f"{MT_BASE_URL}/OpenedOrders"
+    params = {
+        "id": MT_ACCOUNT_ID
+    }
+    try:
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        logging.info(f"MT5 OPENED ORDERS ({res.status_code}): {res.text}")
+        if res.status_code == 200:
+            return _extract_order_list(res.json())
+    except Exception as e:
+        logging.error(f"OpenedOrders exception: {e}")
+    return []
+
+
+def find_matching_orders(exness_symbol, trade_id="", side=""):
+    orders = get_opened_orders()
+    if not orders:
+        return []
+
+    target_comment = (trade_id or "")[:30].strip().lower()
+    target_sym = (exness_symbol or "").strip().lower()
+
+    # 1. Exact/comment match by trade_id (most reliable)
+    if target_comment:
+        comment_matches = []
+        for o in orders:
+            comment = str(o.get("comment") or "").strip().lower()
+            if comment and (comment == target_comment or target_comment in comment):
+                comment_matches.append(o)
+        if comment_matches:
+            return comment_matches
+
+    # 2. Fallback match by symbol + side (in case broker stripped comment)
+    fallback_matches = []
+    for o in orders:
+        sym = str(o.get("symbol") or "").strip().lower()
+        if target_sym and sym == target_sym and _order_matches_side(o, side):
+            fallback_matches.append(o)
+    return fallback_matches
+
+
+def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="", client_order_id=None):
     url = f"{MT_BASE_URL}/OrderSend"
     operation = "Buy" if order_type == "BUY" else "Sell"
     params = {
@@ -81,24 +193,71 @@ def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="")
         "symbol": symbol,
         "operation": operation,
         "volume": str(volume),
-        "comment": comment[:30]
+        "comment": (comment or "")[:30]
     }
     if sl is not None:
         params["stoploss"] = str(round(sl, 2))
     if tp is not None:
         params["takeprofit"] = str(round(tp, 2))
+    if client_order_id:
+        params["clientOrderId"] = client_order_id
 
     try:
-        res = requests.get(url, headers=mt_headers(), params=params, timeout=15)
-        logging.info(f"MT5 TRADE RESPONSE ({res.status_code}): {res.text}")
-        return res.status_code, res.text
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        ok, state = _parse_mt5_success(res.status_code, res.text)
+        logging.info(f"MT5 TRADE RESPONSE ({res.status_code}, ok={ok}, state={state}): {res.text}")
+        return res.status_code, res.text, ok, state
     except Exception as e:
         logging.error(f"MT5 trade exception: {e}")
-        return 500, str(e)
+        return 500, str(e), False, None
+
+
+def modify_order_sl(ticket, new_sl, current_tp=None):
+    url = f"{MT_BASE_URL}/OrderModify"
+    params = {
+        "id": MT_ACCOUNT_ID,
+        "ticket": str(ticket),
+        "stoploss": str(round(new_sl, 2)),
+    }
+    if current_tp is not None and current_tp > 0:
+        params["takeprofit"] = str(round(current_tp, 2))
+
+    try:
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        ok, state = _parse_mt5_success(res.status_code, res.text)
+        logging.info(
+            f"MT5 MODIFY SL RESPONSE ({res.status_code}, ok={ok}, state={state}) "
+            f"ticket={ticket} sl={round(new_sl, 2)}: {res.text}"
+        )
+        return res.status_code, res.text, ok, state
+    except Exception as e:
+        logging.error(f"MT5 modify exception (ticket={ticket}): {e}")
+        return 500, str(e), False, None
+
+
+def close_order(ticket):
+    url = f"{MT_BASE_URL}/OrderClose"
+    params = {
+        "id": MT_ACCOUNT_ID,
+        "ticket": str(ticket),
+    }
+    try:
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        ok, state = _parse_mt5_success(res.status_code, res.text)
+        logging.info(
+            f"MT5 CLOSE ORDER RESPONSE ({res.status_code}, ok={ok}, state={state}) "
+            f"ticket={ticket}: {res.text}"
+        )
+        return res.status_code, res.text, ok, state
+    except Exception as e:
+        logging.error(f"MT5 close exception (ticket={ticket}): {e}")
+        return 500, str(e), False, None
+
 
 @app.route('/', methods=['GET'])
 def home():
     return "Vela -> Exness Market Order Bridge Running!", 200
+
 
 @app.route('/webhook', methods=['POST'])
 def webhook():
@@ -123,18 +282,26 @@ def webhook():
             return jsonify({"status": "ignored", "reason": "duplicate"}), 200
         processed_events.add(event_id)
 
-    event = data.get("event")
-    side = data.get("side", "").lower()
+    event = str(data.get("event") or "").strip().lower()
+    side = str(data.get("side") or "").strip().lower()
     raw_ticker = data.get("ticker", "")
-    trade_id = data.get("trade_id", "")
+    trade_id = str(data.get("trade_id") or "")
 
     exness_symbol = map_symbol(raw_ticker)
 
+    if not (MT_API_KEY and MT_ACCOUNT_ID):
+        logging.warning("MT_API_KEY or MT_ACCOUNT_ID missing!")
+        return jsonify({"status": "error", "message": "Missing MT credentials"}), 500
+
+    # ==========================================
+    # 1. ENTRY / ORDER (Market Entry + Initial SL/TP)
+    # ==========================================
     if event in ("entry", "order"):
         try:
             entry_price = float(data.get("entry"))
             sl_price = float(data.get("sl"))
-            tp_price = float(data.get("tp1")) if data.get("tp1") else None
+            raw_tp = data.get("tp1") if data.get("tp1") is not None else data.get("tp")
+            tp_price = float(raw_tp) if raw_tp else None
         except (TypeError, ValueError) as e:
             logging.error(f"Price conversion error: {e}")
             return jsonify({"status": "error", "message": "Invalid prices"}), 400
@@ -150,52 +317,215 @@ def webhook():
             f"(from {raw_ticker}) | Vol: {volume} | SL Buffer: {sl_distance} pts | TP Buffer: {tp_distance} pts"
         )
 
-        if MT_API_KEY and MT_ACCOUNT_ID:
-            price_data = get_live_price(exness_symbol)
-            live_sl = sl_price
-            live_tp = tp_price
+        price_data = get_live_price(exness_symbol)
+        live_sl = sl_price
+        live_tp = tp_price
 
-            if price_data and "ask" in price_data and "bid" in price_data:
-                live_ask = float(price_data["ask"])
-                live_bid = float(price_data["bid"])
-                if order_type == "BUY":
-                    live_sl = live_ask - sl_distance
-                    live_tp = (live_ask + tp_distance) if tp_distance else None
-                else:
-                    live_sl = live_bid + sl_distance
-                    live_tp = (live_bid - tp_distance) if tp_distance else None
+        if price_data and "ask" in price_data and "bid" in price_data:
+            live_ask = float(price_data["ask"])
+            live_bid = float(price_data["bid"])
+            if order_type == "BUY":
+                live_sl = live_ask - sl_distance
+                live_tp = (live_ask + tp_distance) if tp_distance else None
+            else:
+                live_sl = live_bid + sl_distance
+                live_tp = (live_bid - tp_distance) if tp_distance else None
 
-            status_code, resp_text = place_market_order(
-                symbol=exness_symbol,
-                order_type=order_type,
-                volume=volume,
-                sl=live_sl,
-                tp=live_tp,
-                comment=trade_id
-            )
+        client_order_id = _sanitize_client_order_id(event_id, trade_id)
+        status_code, resp_text, ok, state = place_market_order(
+            symbol=exness_symbol,
+            order_type=order_type,
+            volume=volume,
+            sl=live_sl,
+            tp=live_tp,
+            comment=trade_id,
+            client_order_id=client_order_id
+        )
+        return jsonify({
+            "status": "executed" if ok else "rejected_or_error",
+            "state": state,
+            "symbol": exness_symbol,
+            "side": order_type,
+            "volume": volume,
+            "mt5_response": resp_text
+        }), 200
+
+    # ==========================================
+    # 2. BREAK-EVEN (MOVE SL -> MT5 OPEN PRICE)
+    # ==========================================
+    elif event in ("be", "breakeven", "sl_be", "move_to_be"):
+        logging.info(f"MOVE TO BE | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
+        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
+
+        if not matching_orders:
+            logging.warning(f"BE SKIPPED: No open order found for {trade_id} ({exness_symbol})")
             return jsonify({
-                "status": "executed" if status_code in (200, 201) else "error",
-                "symbol": exness_symbol,
-                "side": order_type,
-                "volume": volume,
-                "mt5_response": resp_text
+                "status": "not_found",
+                "action": "move_to_be",
+                "trade_id": trade_id,
+                "symbol": exness_symbol
             }), 200
-        else:
-            logging.warning("MT_API_KEY or MT_ACCOUNT_ID missing!")
-            return jsonify({"status": "error", "message": "Missing MT credentials"}), 500
 
-    elif event == "be":
-        logging.info(f"MOVE TO BE | {trade_id} | Symbol: {exness_symbol} (SL -> Open Entry Price)")
-        return jsonify({"status": "success", "action": "move_to_be", "symbol": exness_symbol}), 200
+        results = []
+        for o in matching_orders:
+            ticket = o.get("ticket")
+            open_price = _safe_float(o.get("openPrice") or o.get("open_price") or data.get("entry"))
+            current_sl = _safe_float(o.get("stopLoss") or o.get("stoploss") or o.get("sl"))
+            current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
+            order_side = _get_order_side(o) or side
 
-    elif event == "sl":
-        reason = data.get("reason")
-        logging.info(f"SL / EXIT | {trade_id} | Symbol: {exness_symbol} | Reason: {reason}")
-        return jsonify({"status": "success", "action": "sl_event", "symbol": exness_symbol}), 200
+            if ticket is None or open_price is None:
+                logging.error(f"Missing ticket or openPrice in order: {o}")
+                results.append({"ticket": ticket, "status": "error", "reason": "missing_ticket_or_price"})
+                continue
+
+            # Safety: do not move SL backward (wider risk) if already trailed past BE
+            if current_sl is not None and current_sl > 0:
+                if order_side == "long" and open_price <= current_sl:
+                    logging.info(f"BE SKIPPED: ticket={ticket} SL already at/above BE ({current_sl} >= {open_price})")
+                    results.append({"ticket": ticket, "status": "already_better_than_be", "current_sl": current_sl})
+                    continue
+                if order_side == "short" and open_price >= current_sl:
+                    logging.info(f"BE SKIPPED: ticket={ticket} SL already at/below BE ({current_sl} <= {open_price})")
+                    results.append({"ticket": ticket, "status": "already_better_than_be", "current_sl": current_sl})
+                    continue
+
+            status_code, resp_text, ok, state = modify_order_sl(ticket, open_price, current_tp)
+            results.append({
+                "ticket": ticket,
+                "new_sl": round(open_price, 2),
+                "preserved_tp": round(current_tp, 2) if current_tp else None,
+                "executed": ok,
+                "state": state,
+                "http_status": status_code,
+                "mt5_response": resp_text
+            })
+
+        return jsonify({
+            "status": "processed",
+            "action": "move_to_be",
+            "trade_id": trade_id,
+            "symbol": exness_symbol,
+            "results": results
+        }), 200
+
+    # ==========================================
+    # 3. TRAILING SL (MOVE SL SAFELY IN PROFIT DIRECTION)
+    # ==========================================
+    elif event in ("trail", "trailing", "sl_trail", "tsl", "sl_move", "sl_update", "modify", "update_sl"):
+        tv_new_sl = _safe_float(
+            data.get("new_sl")
+            if data.get("new_sl") is not None
+            else (data.get("sl") if data.get("sl") is not None else data.get("price"))
+        )
+        tv_entry = _safe_float(data.get("entry"))
+
+        if tv_new_sl is None:
+            logging.error(f"TRAIL SKIPPED: No SL price in payload: {data}")
+            return jsonify({"status": "error", "message": "Missing new SL price"}), 400
+
+        logging.info(f"TRAIL SL | {trade_id} | Symbol: {exness_symbol} | TV New SL: {tv_new_sl}")
+        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
+
+        if not matching_orders:
+            logging.warning(f"TRAIL SKIPPED: No open order found for {trade_id} ({exness_symbol})")
+            return jsonify({
+                "status": "not_found",
+                "action": "trail_sl",
+                "trade_id": trade_id,
+                "symbol": exness_symbol
+            }), 200
+
+        results = []
+        for o in matching_orders:
+            ticket = o.get("ticket")
+            open_price = _safe_float(o.get("openPrice") or o.get("open_price"))
+            current_sl = _safe_float(o.get("stopLoss") or o.get("stoploss") or o.get("sl"))
+            current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
+            order_side = _get_order_side(o) or side
+
+            if ticket is None:
+                continue
+
+            # Adjust for price offset between TradingView feed and Exness MT5 fill
+            if open_price is not None and tv_entry is not None:
+                target_sl = tv_new_sl + (open_price - tv_entry)
+            else:
+                target_sl = tv_new_sl
+
+            # Safety guard: only trail SL in profit direction (never widen risk)
+            if current_sl is not None and current_sl > 0:
+                if order_side == "long" and target_sl <= current_sl:
+                    logging.info(f"TRAIL SKIPPED: ticket={ticket} {target_sl:.2f} <= current SL {current_sl:.2f}")
+                    results.append({"ticket": ticket, "status": "ignored_worse_sl", "current_sl": current_sl, "requested_sl": round(target_sl, 2)})
+                    continue
+                if order_side == "short" and target_sl >= current_sl:
+                    logging.info(f"TRAIL SKIPPED: ticket={ticket} {target_sl:.2f} >= current SL {current_sl:.2f}")
+                    results.append({"ticket": ticket, "status": "ignored_worse_sl", "current_sl": current_sl, "requested_sl": round(target_sl, 2)})
+                    continue
+
+            status_code, resp_text, ok, state = modify_order_sl(ticket, target_sl, current_tp)
+            results.append({
+                "ticket": ticket,
+                "new_sl": round(target_sl, 2),
+                "preserved_tp": round(current_tp, 2) if current_tp else None,
+                "executed": ok,
+                "state": state,
+                "http_status": status_code,
+                "mt5_response": resp_text
+            })
+
+        return jsonify({
+            "status": "processed",
+            "action": "trail_sl",
+            "trade_id": trade_id,
+            "symbol": exness_symbol,
+            "results": results
+        }), 200
+
+    # ==========================================
+    # 4. TP / SL / BE-EXIT / EXIT -> CLOSE POSITION ON MT5
+    # ==========================================
+    elif event in ("tp", "tp1", "tp2", "tp3", "take_profit", "takeprofit", "sl", "sl_hit", "be_exit", "breakeven_exit", "exit", "close"):
+        reason = data.get("reason", event)
+        logging.info(f"CLOSE EVENT ({event}) | {trade_id} | Symbol: {exness_symbol} | Reason: {reason}")
+        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
+
+        if not matching_orders:
+            logging.info(f"CLOSE SKIPPED: No open order found (maybe already closed) for {trade_id} ({exness_symbol})")
+            return jsonify({
+                "status": "already_closed_or_not_found",
+                "action": f"close_{event}",
+                "trade_id": trade_id,
+                "symbol": exness_symbol
+            }), 200
+
+        results = []
+        for o in matching_orders:
+            ticket = o.get("ticket")
+            if ticket is None:
+                continue
+            status_code, resp_text, ok, state = close_order(ticket)
+            results.append({
+                "ticket": ticket,
+                "executed": ok,
+                "state": state,
+                "http_status": status_code,
+                "mt5_response": resp_text
+            })
+
+        return jsonify({
+            "status": "processed",
+            "action": f"close_{event}",
+            "trade_id": trade_id,
+            "symbol": exness_symbol,
+            "results": results
+        }), 200
 
     else:
         logging.info(f"OTHER EVENT: {data}")
         return jsonify({"status": "success", "received_event": event}), 200
+
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
