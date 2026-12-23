@@ -30,7 +30,7 @@ MT_API_KEY = os.environ.get("MT_API_KEY", "")
 MT_ACCOUNT_ID = os.environ.get("MT_ACCOUNT_ID", "")
 DEFAULT_LOT = float(os.environ.get("LOT_SIZE", "0.01"))
 
-# Symbol-wise Lot Size (Bhavishyat Render Env Var madhun pan badalta yeil)
+# Symbol-wise Lot Size
 SYMBOL_LOTS = {
     "USTEC": float(os.environ.get("USTEC_LOT", "0.05")),
     "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
@@ -48,7 +48,6 @@ def map_symbol(raw_ticker):
     return raw_ticker
 
 def get_lot_size(exness_symbol, data):
-    # Jar TradingView alert madhun qty/lot yet asel tar te, nahitar symbol nusar lot
     for base_sym, lot in SYMBOL_LOTS.items():
         if exness_symbol and exness_symbol.upper().startswith(base_sym):
             return lot
@@ -56,14 +55,17 @@ def get_lot_size(exness_symbol, data):
 
 def mt_headers():
     return {
-        "auth-token": MT_API_KEY,
-        "Content-Type": "application/json"
+        "x-api-key": MT_API_KEY
     }
 
 def get_live_price(symbol):
-    url = f"{MT_BASE_URL}/users/current/accounts/{MT_ACCOUNT_ID}/symbols/{symbol}/current-price"
+    url = f"{MT_BASE_URL}/GetQuote"
+    params = {
+        "id": MT_ACCOUNT_ID,
+        "symbol": symbol
+    }
     try:
-        res = requests.get(url, headers=mt_headers(), timeout=10)
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=10)
         if res.status_code == 200:
             return res.json()
         logging.error(f"Price fetch failed ({res.status_code}): {res.text}")
@@ -72,21 +74,22 @@ def get_live_price(symbol):
     return None
 
 def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment=""):
-    url = f"{MT_BASE_URL}/users/current/accounts/{MT_ACCOUNT_ID}/trade"
-    action_type = "ORDER_TYPE_BUY" if order_type == "BUY" else "ORDER_TYPE_SELL"
-    payload = {
-        "actionType": action_type,
+    url = f"{MT_BASE_URL}/OrderSend"
+    operation = "Buy" if order_type == "BUY" else "Sell"
+    params = {
+        "id": MT_ACCOUNT_ID,
         "symbol": symbol,
-        "volume": volume,
+        "operation": operation,
+        "volume": str(volume),
         "comment": comment[:30]
     }
     if sl is not None:
-        payload["stopLoss"] = round(sl, 2)
+        params["stoploss"] = str(round(sl, 2))
     if tp is not None:
-        payload["takeProfit"] = round(tp, 2)
+        params["takeprofit"] = str(round(tp, 2))
 
     try:
-        res = requests.post(url, headers=mt_headers(), json=payload, timeout=15)
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=15)
         logging.info(f"MT5 TRADE RESPONSE ({res.status_code}): {res.text}")
         return res.status_code, res.text
     except Exception as e:
@@ -102,7 +105,6 @@ def webhook():
     raw_data = request.get_data(as_text=True)
     logging.info(f"RAW ALERT RECEIVED: {raw_data}")
 
-    # Extra text kadhun fakt {...} madhla JSON extract karne
     match = re.search(r'\{.*\}', raw_data, re.DOTALL)
     if not match:
         logging.warning("No JSON found in alert")
@@ -122,25 +124,21 @@ def webhook():
         processed_events.add(event_id)
 
     event = data.get("event")
-    side = data.get("side", "").lower()   # "long" kiva "short"
+    side = data.get("side", "").lower()
     raw_ticker = data.get("ticker", "")
     trade_id = data.get("trade_id", "")
 
-    # 1. Ticker map karne (e.g. IC:USTEC -> USTEC)
     exness_symbol = map_symbol(raw_ticker)
 
-    # Vela 'order' kiva 'entry' donhi event support
     if event in ("entry", "order"):
         try:
             entry_price = float(data.get("entry"))
             sl_price = float(data.get("sl"))
-            # tp1 vapraycha (hava asel tar tp2/tp3 karu shaktos)
             tp_price = float(data.get("tp1")) if data.get("tp1") else None
         except (TypeError, ValueError) as e:
             logging.error(f"Price conversion error: {e}")
             return jsonify({"status": "error", "message": "Invalid prices"}), 400
 
-        # Distance / Buffer calculation (Points madhe)
         sl_distance = round(abs(entry_price - sl_price), 2)
         tp_distance = round(abs(tp_price - entry_price), 2) if tp_price else None
 
@@ -152,7 +150,6 @@ def webhook():
             f"(from {raw_ticker}) | Vol: {volume} | SL Buffer: {sl_distance} pts | TP Buffer: {tp_distance} pts"
         )
 
-        # Credentials aslya tar direct live MT5 order place karne
         if MT_API_KEY and MT_ACCOUNT_ID:
             price_data = get_live_price(exness_symbol)
             live_sl = sl_price
