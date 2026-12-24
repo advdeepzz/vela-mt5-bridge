@@ -15,13 +15,16 @@ processed_events = set()
 # SYMBOL MAPPING (Vela -> Exness MT5)
 # ==========================================
 SYMBOL_MAP = {
-    "MNQ": "USTEC",     # CME:MNQ1! -> Exness USTEC
-    "NQ": "USTEC",      # NQ1! -> Exness USTEC
+    "MNQ": "USTEC",      # CME:MNQ1! -> Exness USTEC
+    "NQ": "USTEC",       # NQ1! -> Exness USTEC
     "NAS100": "USTEC",
     "US100": "USTEC",
-    "USTEC": "USTEC",   # IC:USTEC -> Exness USTEC
-    "XAUUSD": "XAUUSD", # Gold -> Exness XAUUSD
-    "GC": "XAUUSD",     # COMEX:GC1! -> Exness XAUUSD
+    "USTEC": "USTEC",    # IC:USTEC -> Exness USTEC
+    "XAUUSD": "XAUUSD",  # Gold -> Exness XAUUSD
+    "GC": "XAUUSD",      # COMEX:GC1! -> Exness XAUUSD
+    "BTCUSDT": "BTCUSD", # Crypto BTCUSDT -> Exness BTCUSD
+    "BTCUSD": "BTCUSD",  # Crypto BTCUSD -> Exness BTCUSD
+    "BTC": "BTCUSD",     # CME:BTC1! / BTC -> Exness BTCUSD
 }
 
 # Environment Variables (Render Dashboard)
@@ -35,6 +38,7 @@ SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प�
 SYMBOL_LOTS = {
     "USTEC": float(os.environ.get("USTEC_LOT", "0.1")),
     "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
+    "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.02")),
 }
 
 MT_BASE_URL = "https://api.metatraderapi.net"
