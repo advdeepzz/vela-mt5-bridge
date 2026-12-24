@@ -206,7 +206,6 @@ def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="",
         if tp is not None:
             params["takeprofit"] = str(round(tp, 2))
         if client_order_id:
-            # प्रत्येक Requote retry साठी वेगळा ID जेणेकरून जुना rejected रिस्पॉन्स परत येणार नाही
             params["clientOrderId"] = (
                 client_order_id if attempt == 1 else f"{client_order_id[:58]}-r{attempt}"
             )
@@ -220,7 +219,7 @@ def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="",
                 f"http={status_code}, ok={ok}, state={state}): {resp_text}"
             )
 
-            # यशस्वी किंवा कायमस्वरूपी रिजेक्शन असल्यास थांबा; फक्त Requote (10004) / No prices (10021) वर retry करा
+            # Stop on success or permanent rejection; retry only on Requote (10004) / No prices (10021)
             if ok or state not in (10004, 10021):
                 return status_code, resp_text, ok, state
 
@@ -314,7 +313,7 @@ def webhook():
         return jsonify({"status": "error", "message": "Missing MT credentials"}), 500
 
     # ==========================================
-    # 1. ENTRY / ORDER (Market Entry + Initial SL/TP)
+    # 1. ENTRY / ORDER (SL/TP aligned to candle close "price")
     # ==========================================
     if event in ("entry", "order"):
         try:
@@ -326,15 +325,26 @@ def webhook():
             logging.error(f"Price conversion error: {e}")
             return jsonify({"status": "error", "message": "Invalid prices"}), 400
 
-        sl_distance = round(abs(entry_price - sl_price), 2)
-        tp_distance = round(abs(tp_price - entry_price), 2) if tp_price else None
+        # Use actual candle close ("price") instead of trendline ("entry") so SL/TP never sit too tight
+        signal_price = _safe_float(data.get("price"))
+        if signal_price is not None and (
+            (side == "long" and signal_price > sl_price) or
+            (side == "short" and signal_price < sl_price)
+        ):
+            ref_price = signal_price
+        else:
+            ref_price = entry_price
+
+        sl_distance = round(abs(ref_price - sl_price), 2)
+        tp_distance = round(abs(tp_price - ref_price), 2) if tp_price else None
 
         order_type = "BUY" if side == "long" else "SELL"
         volume = get_lot_size(exness_symbol, data)
 
         logging.info(
             f"MARKET ORDER READY | {trade_id} | {order_type} {exness_symbol} "
-            f"(from {raw_ticker}) | Vol: {volume} | SL Buffer: {sl_distance} pts | TP Buffer: {tp_distance} pts"
+            f"(ref={ref_price} from {'close' if ref_price == signal_price else 'entry'}) | "
+            f"Vol: {volume} | SL Dist: {sl_distance} pts | TP Dist: {tp_distance} pts"
         )
 
         price_data = get_live_price(exness_symbol)
@@ -371,10 +381,72 @@ def webhook():
         }), 200
 
     # ==========================================
-    # 2. BREAK-EVEN (MOVE SL -> MT5 OPEN PRICE)
+    # 2. HALF-SL AT +1.5R (CUT INITIAL RISK IN HALF: -1.0R -> -0.5R)
     # ==========================================
-    elif event in ("be", "breakeven", "sl_be", "move_to_be"):
-        logging.info(f"MOVE TO BE | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
+    elif event in ("half_sl", "sl_half"):
+        logging.info(f"HALF-SL (-0.5R) | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
+        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
+
+        if not matching_orders:
+            logging.warning(f"HALF-SL SKIPPED: No open order found for {trade_id} ({exness_symbol})")
+            return jsonify({
+                "status": "not_found",
+                "action": "half_sl",
+                "trade_id": trade_id,
+                "symbol": exness_symbol
+            }), 200
+
+        results = []
+        for o in matching_orders:
+            ticket = o.get("ticket")
+            open_price = _safe_float(o.get("openPrice") or o.get("open_price"))
+            current_sl = _safe_float(o.get("stopLoss") or o.get("stoploss") or o.get("sl"))
+            current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
+            order_side = _get_order_side(o) or side
+
+            if ticket is None or open_price is None or current_sl is None or current_sl <= 0:
+                logging.error(f"HALF-SL SKIPPED: Missing ticket/openPrice/current_sl in order: {o}")
+                results.append({"ticket": ticket, "status": "error", "reason": "missing_fields"})
+                continue
+
+            # Only tighten risk if SL is still on the loss side of entry
+            if order_side == "long" and current_sl >= open_price:
+                logging.info(f"HALF-SL SKIPPED: ticket={ticket} SL already at/above entry ({current_sl} >= {open_price})")
+                results.append({"ticket": ticket, "status": "already_at_or_above_be", "current_sl": current_sl})
+                continue
+            if order_side == "short" and current_sl <= open_price:
+                logging.info(f"HALF-SL SKIPPED: ticket={ticket} SL already at/below entry ({current_sl} <= {open_price})")
+                results.append({"ticket": ticket, "status": "already_at_or_below_be", "current_sl": current_sl})
+                continue
+
+            # Exact midpoint between MT5 openPrice and current SL (-0.5R)
+            half_sl = (open_price + current_sl) / 2.0
+
+            status_code, resp_text, ok, state = modify_order_sl(ticket, half_sl, current_tp)
+            results.append({
+                "ticket": ticket,
+                "old_sl": round(current_sl, 2),
+                "new_sl": round(half_sl, 2),
+                "preserved_tp": round(current_tp, 2) if current_tp else None,
+                "executed": ok,
+                "state": state,
+                "http_status": status_code,
+                "mt5_response": resp_text
+            })
+
+        return jsonify({
+            "status": "processed",
+            "action": "half_sl",
+            "trade_id": trade_id,
+            "symbol": exness_symbol,
+            "results": results
+        }), 200
+
+    # ==========================================
+    # 3. REVERSAL / BREAK-EVEN (MOVE SL -> MT5 OPEN PRICE IF IN PROFIT)
+    # ==========================================
+    elif event in ("reversal_be", "be", "breakeven", "sl_be", "move_to_be"):
+        logging.info(f"MOVE TO BE ({event}) | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
         matching_orders = find_matching_orders(exness_symbol, trade_id, side)
 
         if not matching_orders:
@@ -385,6 +457,10 @@ def webhook():
                 "trade_id": trade_id,
                 "symbol": exness_symbol
             }), 200
+
+        price_data = get_live_price(exness_symbol)
+        live_bid = _safe_float(price_data.get("bid")) if isinstance(price_data, dict) else None
+        live_ask = _safe_float(price_data.get("ask")) if isinstance(price_data, dict) else None
 
         results = []
         for o in matching_orders:
@@ -399,7 +475,17 @@ def webhook():
                 results.append({"ticket": ticket, "status": "error", "reason": "missing_ticket_or_price"})
                 continue
 
-            # Safety: do not move SL backward (wider risk) if already trailed past BE
+            # Only move SL to BE if currently in profit (MT5 forbids BE SL when in loss)
+            if order_side == "long" and live_bid is not None and live_bid <= open_price:
+                logging.info(f"BE SKIPPED (not in profit): ticket={ticket} bid={live_bid} <= open={open_price}")
+                results.append({"ticket": ticket, "status": "skipped_not_in_profit", "bid": live_bid, "open": open_price})
+                continue
+            if order_side == "short" and live_ask is not None and live_ask >= open_price:
+                logging.info(f"BE SKIPPED (not in profit): ticket={ticket} ask={live_ask} >= open={open_price}")
+                results.append({"ticket": ticket, "status": "skipped_not_in_profit", "ask": live_ask, "open": open_price})
+                continue
+
+            # Safety: do not move SL backward if already trailed past BE
             if current_sl is not None and current_sl > 0:
                 if order_side == "long" and open_price <= current_sl:
                     logging.info(f"BE SKIPPED: ticket={ticket} SL already at/above BE ({current_sl} >= {open_price})")
@@ -424,80 +510,6 @@ def webhook():
         return jsonify({
             "status": "processed",
             "action": "move_to_be",
-            "trade_id": trade_id,
-            "symbol": exness_symbol,
-            "results": results
-        }), 200
-
-    # ==========================================
-    # 3. TRAILING SL (MOVE SL SAFELY IN PROFIT DIRECTION)
-    # ==========================================
-    elif event in ("trail", "trailing", "sl_trail", "tsl", "sl_move", "sl_update", "modify", "update_sl"):
-        tv_new_sl = _safe_float(
-            data.get("new_sl")
-            if data.get("new_sl") is not None
-            else (data.get("sl") if data.get("sl") is not None else data.get("price"))
-        )
-        tv_entry = _safe_float(data.get("entry"))
-
-        if tv_new_sl is None:
-            logging.error(f"TRAIL SKIPPED: No SL price in payload: {data}")
-            return jsonify({"status": "error", "message": "Missing new SL price"}), 400
-
-        logging.info(f"TRAIL SL | {trade_id} | Symbol: {exness_symbol} | TV New SL: {tv_new_sl}")
-        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
-
-        if not matching_orders:
-            logging.warning(f"TRAIL SKIPPED: No open order found for {trade_id} ({exness_symbol})")
-            return jsonify({
-                "status": "not_found",
-                "action": "trail_sl",
-                "trade_id": trade_id,
-                "symbol": exness_symbol
-            }), 200
-
-        results = []
-        for o in matching_orders:
-            ticket = o.get("ticket")
-            open_price = _safe_float(o.get("openPrice") or o.get("open_price"))
-            current_sl = _safe_float(o.get("stopLoss") or o.get("stoploss") or o.get("sl"))
-            current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
-            order_side = _get_order_side(o) or side
-
-            if ticket is None:
-                continue
-
-            # Adjust for price offset between TradingView feed and Exness MT5 fill
-            if open_price is not None and tv_entry is not None:
-                target_sl = tv_new_sl + (open_price - tv_entry)
-            else:
-                target_sl = tv_new_sl
-
-            # Safety guard: only trail SL in profit direction (never widen risk)
-            if current_sl is not None and current_sl > 0:
-                if order_side == "long" and target_sl <= current_sl:
-                    logging.info(f"TRAIL SKIPPED: ticket={ticket} {target_sl:.2f} <= current SL {current_sl:.2f}")
-                    results.append({"ticket": ticket, "status": "ignored_worse_sl", "current_sl": current_sl, "requested_sl": round(target_sl, 2)})
-                    continue
-                if order_side == "short" and target_sl >= current_sl:
-                    logging.info(f"TRAIL SKIPPED: ticket={ticket} {target_sl:.2f} >= current SL {current_sl:.2f}")
-                    results.append({"ticket": ticket, "status": "ignored_worse_sl", "current_sl": current_sl, "requested_sl": round(target_sl, 2)})
-                    continue
-
-            status_code, resp_text, ok, state = modify_order_sl(ticket, target_sl, current_tp)
-            results.append({
-                "ticket": ticket,
-                "new_sl": round(target_sl, 2),
-                "preserved_tp": round(current_tp, 2) if current_tp else None,
-                "executed": ok,
-                "state": state,
-                "http_status": status_code,
-                "mt5_response": resp_text
-            })
-
-        return jsonify({
-            "status": "processed",
-            "action": "trail_sl",
             "trade_id": trade_id,
             "symbol": exness_symbol,
             "results": results
