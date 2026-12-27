@@ -447,17 +447,19 @@ def webhook():
         }), 200
 
     # ==========================================
-    # 3. REVERSAL / BREAK-EVEN (MOVE SL -> MT5 OPEN PRICE IF IN PROFIT)
+    # 3. TRAILING SL / BREAK-EVEN (USES INCOMING "sl" FIRST, FALLS BACK TO OPEN PRICE)
     # ==========================================
-    elif event in ("reversal_be", "be", "breakeven", "sl_be", "move_to_be"):
-        logging.info(f"MOVE TO BE ({event}) | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
+    elif event in ("reversal_be", "be", "breakeven", "sl_be", "move_to_be", "tsl", "trail", "trail_sl", "trailing_sl"):
+        incoming_sl = _safe_float(data.get("sl"))
+        mode_tag = "TRAIL_SL" if (incoming_sl is not None and incoming_sl > 0) else "MOVE_TO_BE"
+        logging.info(f"{mode_tag} ({event}) | {trade_id} | Symbol: {exness_symbol} | Side: {side} | incoming_sl={incoming_sl}")
         matching_orders = find_matching_orders(exness_symbol, trade_id, side)
 
         if not matching_orders:
-            logging.warning(f"BE SKIPPED: No open order found for {trade_id} ({exness_symbol})")
+            logging.warning(f"{mode_tag} SKIPPED: No open order found for {trade_id} ({exness_symbol})")
             return jsonify({
                 "status": "not_found",
-                "action": "move_to_be",
+                "action": mode_tag.lower(),
                 "trade_id": trade_id,
                 "symbol": exness_symbol
             }), 200
@@ -474,36 +476,41 @@ def webhook():
             current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
             order_side = _get_order_side(o) or side
 
-            if ticket is None or open_price is None:
-                logging.error(f"Missing ticket or openPrice in order: {o}")
-                results.append({"ticket": ticket, "status": "error", "reason": "missing_ticket_or_price"})
+            # Use incoming trailing SL when provided; only fall back to open_price (BE) when "sl" is missing
+            target_sl = incoming_sl if (incoming_sl is not None and incoming_sl > 0) else open_price
+
+            if ticket is None or target_sl is None or target_sl <= 0:
+                logging.error(f"{mode_tag} SKIPPED: Missing ticket or target_sl in order/payload: {o}")
+                results.append({"ticket": ticket, "status": "error", "reason": "missing_ticket_or_sl"})
                 continue
 
-            # Only move SL to BE if currently in profit (MT5 forbids BE SL when in loss)
-            if order_side == "long" and live_bid is not None and live_bid <= open_price:
-                logging.info(f"BE SKIPPED (not in profit): ticket={ticket} bid={live_bid} <= open={open_price}")
-                results.append({"ticket": ticket, "status": "skipped_not_in_profit", "bid": live_bid, "open": open_price})
+            # MT5 safety: SL must be strictly on the valid side of live bid/ask
+            if order_side == "long" and live_bid is not None and target_sl >= live_bid:
+                logging.info(f"{mode_tag} SKIPPED (SL >= bid): ticket={ticket} target_sl={target_sl} >= bid={live_bid}")
+                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_bid", "bid": live_bid, "target_sl": target_sl})
                 continue
-            if order_side == "short" and live_ask is not None and live_ask >= open_price:
-                logging.info(f"BE SKIPPED (not in profit): ticket={ticket} ask={live_ask} >= open={open_price}")
-                results.append({"ticket": ticket, "status": "skipped_not_in_profit", "ask": live_ask, "open": open_price})
+            if order_side == "short" and live_ask is not None and target_sl <= live_ask:
+                logging.info(f"{mode_tag} SKIPPED (SL <= ask): ticket={ticket} target_sl={target_sl} <= ask={live_ask}")
+                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_ask", "ask": live_ask, "target_sl": target_sl})
                 continue
 
-            # Safety: do not move SL backward if already trailed past BE
+            # Only tighten SL forward — never loosen/move SL backward
             if current_sl is not None and current_sl > 0:
-                if order_side == "long" and open_price <= current_sl:
-                    logging.info(f"BE SKIPPED: ticket={ticket} SL already at/above BE ({current_sl} >= {open_price})")
-                    results.append({"ticket": ticket, "status": "already_better_than_be", "current_sl": current_sl})
+                if order_side == "long" and target_sl <= current_sl:
+                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={target_sl} <= current_sl={current_sl}")
+                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": target_sl})
                     continue
-                if order_side == "short" and open_price >= current_sl:
-                    logging.info(f"BE SKIPPED: ticket={ticket} SL already at/below BE ({current_sl} <= {open_price})")
-                    results.append({"ticket": ticket, "status": "already_better_than_be", "current_sl": current_sl})
+                if order_side == "short" and target_sl >= current_sl:
+                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={target_sl} >= current_sl={current_sl}")
+                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": target_sl})
                     continue
 
-            status_code, resp_text, ok, state = modify_order_sl(ticket, open_price, current_tp)
+            status_code, resp_text, ok, state = modify_order_sl(ticket, target_sl, current_tp)
             results.append({
                 "ticket": ticket,
-                "new_sl": round(open_price, 2),
+                "mode": mode_tag.lower(),
+                "old_sl": round(current_sl, 2) if current_sl else None,
+                "new_sl": round(target_sl, 2),
                 "preserved_tp": round(current_tp, 2) if current_tp else None,
                 "executed": ok,
                 "state": state,
@@ -513,7 +520,7 @@ def webhook():
 
         return jsonify({
             "status": "processed",
-            "action": "move_to_be",
+            "action": mode_tag.lower(),
             "trade_id": trade_id,
             "symbol": exness_symbol,
             "results": results
