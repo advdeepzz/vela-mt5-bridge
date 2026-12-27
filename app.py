@@ -38,7 +38,7 @@ SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प�
 SYMBOL_LOTS = {
     "USTEC": float(os.environ.get("USTEC_LOT", "0.1")),
     "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
-    "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.02")),
+    "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.04")),
 }
 
 MT_BASE_URL = "https://api.metatraderapi.net"
