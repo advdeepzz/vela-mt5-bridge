@@ -317,7 +317,7 @@ def webhook():
         return jsonify({"status": "error", "message": "Missing MT credentials"}), 500
 
     # ==========================================
-    # 1. ENTRY / ORDER (SL/TP aligned to candle close "price")
+    # 1. ENTRY / ORDER (SL/TP aligned to live Exness bid/ask via distance)
     # ==========================================
     if event in ("entry", "order"):
         try:
@@ -447,12 +447,16 @@ def webhook():
         }), 200
 
     # ==========================================
-    # 3. TRAILING SL / BREAK-EVEN (USES INCOMING "sl" FIRST, FALLS BACK TO OPEN PRICE)
+    # 3. TRAILING SL / BREAK-EVEN (OFFSET-ADJUSTED TO EXNESS open_price!)
     # ==========================================
     elif event in ("reversal_be", "be", "breakeven", "sl_be", "move_to_be", "tsl", "trail", "trail_sl", "trailing_sl"):
         incoming_sl = _safe_float(data.get("sl"))
+        tv_entry = _safe_float(data.get("entry"))
         mode_tag = "TRAIL_SL" if (incoming_sl is not None and incoming_sl > 0) else "MOVE_TO_BE"
-        logging.info(f"{mode_tag} ({event}) | {trade_id} | Symbol: {exness_symbol} | Side: {side} | incoming_sl={incoming_sl}")
+        logging.info(
+            f"{mode_tag} ({event}) | {trade_id} | Symbol: {exness_symbol} | "
+            f"Side: {side} | tv_entry={tv_entry} | incoming_sl={incoming_sl}"
+        )
         matching_orders = find_matching_orders(exness_symbol, trade_id, side)
 
         if not matching_orders:
@@ -471,13 +475,26 @@ def webhook():
         results = []
         for o in matching_orders:
             ticket = o.get("ticket")
-            open_price = _safe_float(o.get("openPrice") or o.get("open_price") or data.get("entry"))
+            mt5_open = _safe_float(o.get("openPrice") or o.get("open_price"))
             current_sl = _safe_float(o.get("stopLoss") or o.get("stoploss") or o.get("sl"))
             current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
             order_side = _get_order_side(o) or side
 
-            # Use incoming trailing SL when provided; only fall back to open_price (BE) when "sl" is missing
-            target_sl = incoming_sl if (incoming_sl is not None and incoming_sl > 0) else open_price
+            # Offset-adjusted SL: preserves exact point distance relative to Exness open_price
+            # Fixes USTEC (~28 pts) & BTCUSD feed mismatch between TradingView and Exness!
+            if incoming_sl is not None and incoming_sl > 0:
+                if tv_entry is not None and tv_entry > 0 and mt5_open is not None and mt5_open > 0:
+                    sl_offset = incoming_sl - tv_entry
+                    target_sl = mt5_open + sl_offset
+                    logging.info(
+                        f"{mode_tag} OFFSET ADJUSTED | ticket={ticket} | "
+                        f"tv_entry={tv_entry} tv_sl={incoming_sl} offset={round(sl_offset, 2)} | "
+                        f"mt5_open={mt5_open} -> target_sl={round(target_sl, 2)}"
+                    )
+                else:
+                    target_sl = incoming_sl
+            else:
+                target_sl = mt5_open if (mt5_open is not None and mt5_open > 0) else tv_entry
 
             if ticket is None or target_sl is None or target_sl <= 0:
                 logging.error(f"{mode_tag} SKIPPED: Missing ticket or target_sl in order/payload: {o}")
@@ -486,23 +503,23 @@ def webhook():
 
             # MT5 safety: SL must be strictly on the valid side of live bid/ask
             if order_side == "long" and live_bid is not None and target_sl >= live_bid:
-                logging.info(f"{mode_tag} SKIPPED (SL >= bid): ticket={ticket} target_sl={target_sl} >= bid={live_bid}")
-                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_bid", "bid": live_bid, "target_sl": target_sl})
+                logging.info(f"{mode_tag} SKIPPED (SL >= bid): ticket={ticket} target_sl={round(target_sl, 2)} >= bid={live_bid}")
+                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_bid", "bid": live_bid, "target_sl": round(target_sl, 2)})
                 continue
             if order_side == "short" and live_ask is not None and target_sl <= live_ask:
-                logging.info(f"{mode_tag} SKIPPED (SL <= ask): ticket={ticket} target_sl={target_sl} <= ask={live_ask}")
-                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_ask", "ask": live_ask, "target_sl": target_sl})
+                logging.info(f"{mode_tag} SKIPPED (SL <= ask): ticket={ticket} target_sl={round(target_sl, 2)} <= ask={live_ask}")
+                results.append({"ticket": ticket, "status": "skipped_invalid_sl_vs_ask", "ask": live_ask, "target_sl": round(target_sl, 2)})
                 continue
 
             # Only tighten SL forward — never loosen/move SL backward
             if current_sl is not None and current_sl > 0:
                 if order_side == "long" and target_sl <= current_sl:
-                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={target_sl} <= current_sl={current_sl}")
-                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": target_sl})
+                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={round(target_sl, 2)} <= current_sl={current_sl}")
+                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": round(target_sl, 2)})
                     continue
                 if order_side == "short" and target_sl >= current_sl:
-                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={target_sl} >= current_sl={current_sl}")
-                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": target_sl})
+                    logging.info(f"{mode_tag} SKIPPED (not tighter): ticket={ticket} target_sl={round(target_sl, 2)} >= current_sl={current_sl}")
+                    results.append({"ticket": ticket, "status": "already_better_than_target", "current_sl": current_sl, "target_sl": round(target_sl, 2)})
                     continue
 
             status_code, resp_text, ok, state = modify_order_sl(ticket, target_sl, current_tp)
