@@ -36,8 +36,8 @@ SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प�
 
 # Symbol-wise Lot Size
 SYMBOL_LOTS = {
-    "USTEC": float(os.environ.get("USTEC_LOT", "0.1")),
-    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
+    "USTEC": float(os.environ.get("USTEC_LOT", "0.20")),
+    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.04")),
     "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.04")),
 }
 
@@ -235,6 +235,60 @@ def place_market_order(symbol, order_type, volume, sl=None, tp=None, comment="",
     return status_code, resp_text, ok, state
 
 
+def place_limit_order(symbol, side, volume, price, sl=None, tp=None, comment="", client_order_id=None):
+    """Places a pending BuyLimit or SellLimit order on MT5 via /OrderSend."""
+    url = f"{MT_BASE_URL}/OrderSend"
+    operation = "BuyLimit" if side == "long" else "SellLimit"
+    params = {
+        "id": MT_ACCOUNT_ID,
+        "symbol": symbol,
+        "operation": operation,
+        "volume": str(volume),
+        "price": str(round(price, 2)),
+        "comment": (comment or "")[:30]
+    }
+    if sl is not None and sl > 0:
+        params["stoploss"] = str(round(sl, 2))
+    if tp is not None and tp > 0:
+        params["takeprofit"] = str(round(tp, 2))
+    if client_order_id:
+        params["clientOrderId"] = client_order_id
+
+    try:
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        ok, state = _parse_mt5_success(res.status_code, res.text)
+        logging.info(
+            f"MT5 LIMIT ORDER ({operation}) RESPONSE ({res.status_code}, ok={ok}, state={state}) "
+            f"price={round(price, 2)} sl={round(sl, 2) if sl else None}: {res.text}"
+        )
+        return res.status_code, res.text, ok, state
+    except Exception as e:
+        logging.error(f"MT5 limit order exception: {e}")
+        return 500, str(e), False, None
+
+
+def delete_pending_order(ticket):
+    """Cancels a pending MT5 limit order via /OrderDelete."""
+    url = f"{MT_BASE_URL}/OrderDelete"
+    params = {
+        "id": MT_ACCOUNT_ID,
+        "ticket": str(ticket)
+    }
+    try:
+        res = requests.get(url, headers=mt_headers(), params=params, timeout=30)
+        ok, state = _parse_mt5_success(res.status_code, res.text)
+        logging.info(f"MT5 ORDER DELETE ({res.status_code}, ok={ok}, state={state}) ticket={ticket}: {res.text}")
+        return res.status_code, res.text, ok, state
+    except Exception as e:
+        logging.error(f"MT5 delete pending exception (ticket={ticket}): {e}")
+        return 500, str(e), False, None
+
+
+def _is_pending_limit_order(order):
+    otype = str(order.get("orderType") or order.get("type") or order.get("operation") or "").lower()
+    return ("limit" in otype) or (otype in ("2", "3"))
+
+
 def modify_order_sl(ticket, new_sl, current_tp=None):
     url = f"{MT_BASE_URL}/OrderModify"
     params = {
@@ -279,7 +333,7 @@ def close_order(ticket):
 
 @app.route('/', methods=['GET'])
 def home():
-    return "Vela -> Exness Market Order Bridge Running!", 200
+    return "Vela -> Exness Market + Limit Pending Order Bridge Running!", 200
 
 
 @app.route('/webhook', methods=['POST'])
@@ -382,6 +436,105 @@ def webhook():
             "side": order_type,
             "volume": volume,
             "mt5_response": resp_text
+        }), 200
+
+    # ==========================================
+    # 1B. LIMIT PENDING ORDER (BuyLimit / SellLimit)
+    # ==========================================
+    elif event in ("limit_entry", "buy_limit", "sell_limit", "pending_limit"):
+        if not side:
+            if event == "buy_limit":
+                side = "long"
+            elif event == "sell_limit":
+                side = "short"
+
+        limit_price = _safe_float(data.get("price") or data.get("entry"))
+        sl_price = _safe_float(data.get("sl"))
+        tp_price = _safe_float(data.get("tp3") or data.get("tp1") or data.get("tp"))
+        volume = get_lot_size(exness_symbol, data)
+
+        if limit_price is None or limit_price <= 0:
+            logging.error(f"LIMIT ENTRY SKIPPED: Missing limit price for {trade_id}")
+            return jsonify({"status": "error", "reason": "missing_limit_price"}), 200
+
+        price_data = get_live_price(exness_symbol)
+        live_ask = _safe_float(price_data.get("ask")) if isinstance(price_data, dict) else None
+        live_bid = _safe_float(price_data.get("bid")) if isinstance(price_data, dict) else None
+
+        # MT5 rule: BuyLimit must be strictly BELOW live ask; SellLimit strictly ABOVE live bid
+        if side == "long" and live_ask is not None and limit_price >= live_ask:
+            logging.info(
+                f"LIMIT BUY SKIPPED (already at/below limit): {trade_id} "
+                f"limit={limit_price} >= ask={live_ask}"
+            )
+            return jsonify({
+                "status": "skipped_price_already_passed",
+                "side": "long",
+                "limit_price": limit_price,
+                "ask": live_ask
+            }), 200
+
+        if side == "short" and live_bid is not None and limit_price <= live_bid:
+            logging.info(
+                f"LIMIT SELL SKIPPED (already at/above limit): {trade_id} "
+                f"limit={limit_price} <= bid={live_bid}"
+            )
+            return jsonify({
+                "status": "skipped_price_already_passed",
+                "side": "short",
+                "limit_price": limit_price,
+                "bid": live_bid
+            }), 200
+
+        client_order_id = _sanitize_client_order_id(event_id, trade_id)
+        status_code, resp_text, ok, state = place_limit_order(
+            symbol=exness_symbol,
+            side=side,
+            volume=volume,
+            price=limit_price,
+            sl=sl_price,
+            tp=tp_price,
+            comment=trade_id,
+            client_order_id=client_order_id
+        )
+        return jsonify({
+            "status": "pending_placed" if ok else "rejected_or_error",
+            "state": state,
+            "symbol": exness_symbol,
+            "side": "BuyLimit" if side == "long" else "SellLimit",
+            "volume": volume,
+            "price": round(limit_price, 2),
+            "sl": round(sl_price, 2) if sl_price else None,
+            "tp": round(tp_price, 2) if tp_price else None,
+            "mt5_response": resp_text
+        }), 200
+
+    # ==========================================
+    # 1C. CANCEL PENDING LIMIT ORDER
+    # ==========================================
+    elif event in ("cancel_limit", "delete_limit", "cancel_pending"):
+        logging.info(f"CANCEL PENDING | {trade_id} | Symbol: {exness_symbol} | Side: {side}")
+        matching_orders = find_matching_orders(exness_symbol, trade_id, side)
+        cancelled = []
+        for o in matching_orders:
+            if not _is_pending_limit_order(o):
+                continue
+            ticket = o.get("ticket")
+            if ticket is None:
+                continue
+            sc, rt, ok, st = delete_pending_order(ticket)
+            cancelled.append({
+                "ticket": ticket,
+                "executed": ok,
+                "state": st,
+                "http_status": sc,
+                "mt5_response": rt
+            })
+        return jsonify({
+            "status": "processed",
+            "action": "cancel_limit",
+            "trade_id": trade_id,
+            "cancelled": cancelled
         }), 200
 
     # ==========================================
