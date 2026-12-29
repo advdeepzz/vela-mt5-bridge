@@ -37,7 +37,7 @@ SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प�
 # Symbol-wise Lot Size
 SYMBOL_LOTS = {
     "USTEC": float(os.environ.get("USTEC_LOT", "0.20")),
-    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.04")),
+    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.02")),
     "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.04")),
 }
 
