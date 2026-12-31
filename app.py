@@ -36,8 +36,8 @@ SLIPPAGE = os.environ.get("SLIPPAGE", "100")  # USTEC वर 100 pts = 1.00 प�
 
 # Symbol-wise Lot Size
 SYMBOL_LOTS = {
-    "USTEC": float(os.environ.get("USTEC_LOT", "0.20")),
-    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.02")),
+    "USTEC": float(os.environ.get("USTEC_LOT", "0.10")),
+    "XAUUSD": float(os.environ.get("XAUUSD_LOT", "0.01")),
     "BTCUSD": float(os.environ.get("BTCUSD_LOT", "0.04")),
 }
 
@@ -633,9 +633,13 @@ def webhook():
             current_tp = _safe_float(o.get("takeProfit") or o.get("takeprofit") or o.get("tp"))
             order_side = _get_order_side(o) or side
 
-            # Offset-adjusted SL: preserves exact point distance relative to Exness open_price
-            # Fixes USTEC (~28 pts) & BTCUSD feed mismatch between TradingView and Exness!
-            if incoming_sl is not None and incoming_sl > 0:
+            # For explicit BE events, ALWAYS anchor directly to Exness mt5_open!
+            # For trailing SL events, offset-adjust using TradingView entry -> Exness mt5_open.
+            is_be_event = event in ("reversal_be", "be", "breakeven", "sl_be", "move_to_be")
+            if is_be_event and mt5_open is not None and mt5_open > 0:
+                target_sl = mt5_open
+                logging.info(f"{mode_tag} BE ANCHORED TO EXNESS OPEN | ticket={ticket} target_sl={round(target_sl, 2)}")
+            elif incoming_sl is not None and incoming_sl > 0:
                 if tv_entry is not None and tv_entry > 0 and mt5_open is not None and mt5_open > 0:
                     sl_offset = incoming_sl - tv_entry
                     target_sl = mt5_open + sl_offset
